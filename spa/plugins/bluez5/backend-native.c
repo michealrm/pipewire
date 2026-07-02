@@ -222,6 +222,9 @@ struct rfcomm {
 	unsigned int codec_negotiation_supported:1;
 	unsigned int hfp_ag_switching_codec:1;
 	unsigned int hfp_ag_initial_codec_setup:2;
+	/* AG voice-recognition (e.g. MSI Nano Pen): a codec connection is being
+	 * (re)run as part of starting the VR session, deferring SCO until AT+BCS. */
+	unsigned int hfp_ag_vr_codec_pending:1;
 	unsigned int cind_call_active:1;
 	unsigned int cind_call_notify:1;
 	unsigned int extended_error_reporting:1;
@@ -604,6 +607,30 @@ static ssize_t rfcomm_send_cmd(struct rfcomm *rfcomm, int next_state, DBusMessag
 
 	return rfcomm_send_next_cmd(rfcomm);
 }
+
+#ifdef HAVE_BLUEZ_5_BACKEND_HFP_NATIVE
+/*
+ * Some HFP Hands-Free devices keep their microphone muted until the Audio
+ * Gateway starts an AG-initiated Voice Recognition session: the AG must
+ * advertise Voice Recognition (BRSF bit 2) and send "+BVRA: 1" before the SCO
+ * microphone audio becomes real (otherwise the device just streams silence).
+ * This is the same mechanism iOS/Android use to start Siri/Assistant over HFP.
+ *
+ * The MSI Nano Pen (a stylus whose "hold both buttons" gesture is a built-in
+ * Copilot push-to-talk microphone) is such a device. Normal headsets stream
+ * their mic as soon as SCO is up and must NOT receive an unsolicited +BVRA, so
+ * this behaviour is gated per device.
+ *
+ * TODO: replace the device-name match with a proper bluez5 quirk / device
+ * property (e.g. "bluez5.hfp-ag-voice-recognition") before upstreaming.
+ */
+static bool rfcomm_hfp_ag_wants_voice_recognition(const struct rfcomm *rfcomm)
+{
+	const struct spa_bt_device *device = rfcomm->device;
+	return device != NULL && device->name != NULL &&
+		spa_streq(device->name, "Nano Pen");
+}
+#endif
 
 /* from AG to HF/HS */
 SPA_PRINTF_FUNC(2, 3)
@@ -1140,6 +1167,27 @@ static bool rfcomm_hfp_ag(struct rfcomm *rfcomm, char* buf)
 		/* send reply to HF with the features supported by Audio Gateway (=computer) */
 		ag_features |= mm_supported_features();
 		ag_features |= SPA_BT_HFP_AG_FEATURE_HF_INDICATORS | SPA_BT_HFP_AG_FEATURE_ESCO_S4;
+		/* Advertise Voice Recognition for devices whose mic is gated behind it
+		 * (see rfcomm_hfp_ag_wants_voice_recognition); without this the HF will
+		 * not accept the AG-initiated +BVRA that unmutes its microphone. Also
+		 * advertise the same extra AG features Windows does for this device
+		 * (notably EC/NR, which the pen probes via AT+NREC), in case the pen
+		 * gates its mic on the full feature set. Total => 3943, as on Windows. */
+		if (rfcomm_hfp_ag_wants_voice_recognition(rfcomm)) {
+			ag_features |= SPA_BT_HFP_AG_FEATURE_VOICE_RECOG
+				| SPA_BT_HFP_AG_FEATURE_3WAY
+				| SPA_BT_HFP_AG_FEATURE_ECNR
+				| SPA_BT_HFP_AG_FEATURE_REJECT_CALL
+				| SPA_BT_HFP_AG_FEATURE_ENHANCED_CALL_STATUS
+				| SPA_BT_HFP_AG_FEATURE_EXTENDED_RES_CODE;
+		} else if (rfcomm->device != NULL && rfcomm->device->force_voice_recognition) {
+			/* bluez5.force-voice-recognition: advertise only the Voice
+			 * Recognition bit (BRSF bit 2) so spec-compliant headsets keep
+			 * their voice-assistant button bound to AT+BVRA. Unlike the
+			 * AG-initiated case above we do NOT start a VR session or send an
+			 * unsolicited +BVRA; the headset drives VR itself (HF-initiated). */
+			ag_features |= SPA_BT_HFP_AG_FEATURE_VOICE_RECOG;
+		}
 		rfcomm_send_reply(rfcomm, "+BRSF: %u", ag_features);
 		rfcomm_send_reply(rfcomm, "OK");
 	} else if (spa_strstartswith(buf, "AT+BAC=")) {
@@ -1266,6 +1314,18 @@ static bool rfcomm_hfp_ag(struct rfcomm *rfcomm, char* buf)
 		rfcomm->hfp_ag_switching_codec = true;
 		rfcomm->hfp_ag_initial_codec_setup = HFP_AG_INITIAL_CODEC_SETUP_NONE;
 		codec_switch_start_timer(rfcomm, HFP_CODEC_SWITCH_TIMEOUT_MSEC);
+	} else if (spa_strstartswith(buf, "AT+BVRA=")) {
+		/* HF-initiated Voice Recognition (e.g. the voice-assistant button on a
+		 * headset). Only reachable once we advertised the VR bit in +BRSF, i.e.
+		 * for telephony providers or bluez5.force-voice-recognition devices. */
+		unsigned int bvra = 0;
+
+		if (sscanf(buf, "AT+BVRA=%u", &bvra) == 1 && bvra == 1)
+			spa_log_info(backend->log, "BVRA: voice recognition activated by headset");
+		else
+			spa_log_info(backend->log, "BVRA: voice recognition deactivated by headset");
+
+		rfcomm_send_reply(rfcomm, "OK");
 	} else if (spa_strstartswith(buf, "AT+BIA=")) {
 		/* retrieve indicators activation
 		 * form: AT+BIA=[indrep1],[indrep2],[indrepx] */
@@ -1436,6 +1496,26 @@ next_indicator:
 		rfcomm_send_reply(rfcomm, "OK");
 	} else if (spa_strstartswith(buf, "AT+APLSIRI?")) {
 		// This command is sent when we activate Apple extensions
+		rfcomm_send_reply(rfcomm, "OK");
+	} else if (spa_strstartswith(buf, "AT+SAMSUNG=")) {
+		/*
+		 * Samsung Galaxy Buds send proprietary vendor commands over HFP. In
+		 * particular AT+SAMSUNG=VR_BTN,<0|1> negotiates and reports the
+		 * voice-assistant button: the buds keep the button bound to voice
+		 * recognition only if the AG advertises Voice Recognition (BRSF bit 2,
+		 * see bluez5.force-voice-recognition) AND acknowledges these vendor
+		 * commands with OK. A +CME ERROR (the default for unknown commands)
+		 * makes the buds silently reassign the button (e.g. to ANC cycle), so
+		 * it never reports a press. VR_BTN,1 is the press; VR_BTN,0 is release.
+		 * This mirrors how the Apple XAPL/APLSIRI extensions above are ack'd.
+		 */
+		unsigned int vr_btn;
+
+		if (sscanf(buf, "AT+SAMSUNG=VR_BTN,%u", &vr_btn) == 1)
+			spa_log_info(backend->log,
+					"BVRA: voice recognition %s by headset (Samsung VR_BTN=%u)",
+					vr_btn ? "activated" : "deactivated", vr_btn);
+
 		rfcomm_send_reply(rfcomm, "OK");
 	} else if (!mm_is_available(backend->modemmanager)) {
 		spa_log_info(backend->log, "RFCOMM receive command but modem not available: %s", buf);
@@ -2814,10 +2894,34 @@ static int sco_acquire_cb(void *data, bool optional)
 
 	spa_log_debug(backend->log, "transport %p: enter sco_acquire_cb", t);
 
-	if (optional || t->fd > 0)
+	if (optional || t->fd > 0) {
 		sock = t->fd;
-	else
+	} else {
+#ifdef HAVE_BLUEZ_5_BACKEND_HFP_NATIVE
+		/* Devices that gate their mic behind HFP Voice Recognition (e.g. the
+		 * MSI Nano Pen) need the AG to start a VR session AND run a fresh codec
+		 * connection within it before SCO carries real microphone audio — the
+		 * SLC-time codec setup is not enough. Mirror the Windows AG: send
+		 * +BVRA:1, then a codec connection (+BCS) driven through the normal
+		 * switching machinery, and defer SCO. The pen's AT+BCS reply recreates
+		 * the transport and re-acquires it; that second pass (pending cleared)
+		 * does the actual SCO connect. */
+		struct rfcomm *r = td->rfcomm;
+		if (rfcomm_hfp_ag_wants_voice_recognition(r)) {
+			if (!r->hfp_ag_vr_codec_pending && r->codec_negotiation_supported) {
+				r->hfp_ag_vr_codec_pending = true;
+				rfcomm_send_reply(r, "+BVRA: 1");
+				rfcomm_send_reply(r, "+BCS: %u", r->codec);
+				r->hfp_ag_switching_codec = true;
+				codec_switch_start_timer(r, HFP_CODEC_SWITCH_TIMEOUT_MSEC);
+				td->err = -EINPROGRESS;
+				return -EINPROGRESS;
+			}
+			r->hfp_ag_vr_codec_pending = false;
+		}
+#endif
 		sock = sco_do_connect(t);
+	}
 
 	if (sock < 0)
 		goto fail;
@@ -2880,6 +2984,11 @@ static int sco_release_cb(void *data)
 #ifdef HAVE_BLUEZ_5_BACKEND_HFP_NATIVE
 	if (!td->rfcomm->device->disable_dummy_call)
 		rfcomm_hfp_ag_set_cind(td->rfcomm, false);
+	/* End the AG-initiated Voice Recognition session started on acquire. */
+	if (rfcomm_hfp_ag_wants_voice_recognition(td->rfcomm)) {
+		td->rfcomm->hfp_ag_vr_codec_pending = false;
+		rfcomm_send_reply(td->rfcomm, "+BVRA: 0");
+	}
 #endif
 
 	sco_destroy_cb(t);

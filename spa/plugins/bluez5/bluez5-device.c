@@ -3380,6 +3380,9 @@ impl_init(const struct spa_handle_factory *factory,
 		if ((str = spa_dict_lookup(info, "bluez5.disable-dummy-call")) != NULL)
 			this->bt_dev->disable_dummy_call = spa_atob(str);
 
+		if ((str = spa_dict_lookup(info, "bluez5.force-voice-recognition")) != NULL)
+			this->bt_dev->force_voice_recognition = spa_atob(str);
+
 		if ((str = spa_dict_lookup(info, "bluez5.autoswitch-routes")) != NULL)
 			this->autoswitch_routes = spa_atob(str);
 	}

@@ -577,6 +577,10 @@ struct spa_bt_device {
 	uint32_t preferred_profiles;
 
 	bool disable_dummy_call;
+	/* When set, unconditionally advertise HFP AG Voice Recognition (BRSF bit 2)
+	 * so spec-compliant headsets keep their voice-assistant button bound to
+	 * AT+BVRA. Set from the bluez5.force-voice-recognition device property. */
+	bool force_voice_recognition;
 };
 
 struct spa_bt_device *spa_bt_device_find(struct spa_bt_monitor *monitor, const char *path);
